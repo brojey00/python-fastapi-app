@@ -96,6 +96,9 @@ jobs:
         run: kubectl set image deployment/fastapi-deployment fastapi=${{ secrets.DOCKERHUB_USERNAME }}/fastapi-app:${{ needs.docker-build-push.outputs.image_tag }} -n "$NAMESPACE"
       - name: Wait for rollout
         run: kubectl rollout status deployment/fastapi-deployment -n "$NAMESPACE" --timeout=120s
+      - name: Roll back if deployment fails
+        if: failure()
+        run: kubectl rollout undo deployment/fastapi-deployment -n "$NAMESPACE"
       - name: Smoke test
         run: |
           kubectl get pods,svc -n "$NAMESPACE"
