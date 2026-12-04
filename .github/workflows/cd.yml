@@ -1,0 +1,108 @@
+name: CD - Build, Infra & Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  docker-build-push:
+    name: Build & Push Image Docker
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      image_tag: ${{ steps.meta.outputs.sha_short }}
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Generate image tag
+        id: meta
+        run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/fastapi-app:${{ steps.meta.outputs.sha_short }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/fastapi-app:latest
+
+  terraform-infra:
+    name: Terraform – Infrastructure as Code
+    needs: [docker-build-push]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      KUBE_NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
+      TF_VAR_namespace_name: ${{ vars.OPENSHIFT_NAMESPACE }}
+    defaults:
+      run:
+        working-directory: ./terraform
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.0
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          printf '%s\n' "${{ secrets.KUBECONFIG_CONTENT }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+      - run: terraform init
+      - name: Format and validate
+        run: |
+          terraform fmt -check
+          terraform validate
+      - name: Plan changes
+        run: terraform plan -out=tfplan -input=false
+      - name: Apply changes
+        run: terraform apply -auto-approve tfplan
+
+  k8s-deploy:
+    name: Kubernetes – Deploy & Verify
+    needs: [terraform-infra, docker-build-push]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Configure cluster access
+        run: |
+          mkdir -p ~/.kube
+          printf '%s\n' "${{ secrets.KUBECONFIG_CONTENT }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+          test -s ~/.kube/config
+          kubectl config current-context
+      - name: Set initial image in manifest
+        run: sed -i "s|dockerhub-user/fastapi-app|${DOCKERHUB_USERNAME}/fastapi-app|g" k8s/deployment.yml
+      - name: Apply Kubernetes manifests
+        run: kubectl apply -n "$NAMESPACE" -f k8s/
+      - name: Update image
+        run: kubectl set image deployment/fastapi-deployment fastapi=${{ secrets.DOCKERHUB_USERNAME }}/fastapi-app:${{ needs.docker-build-push.outputs.image_tag }} -n "$NAMESPACE"
+      - name: Wait for rollout
+        run: kubectl rollout status deployment/fastapi-deployment -n "$NAMESPACE" --timeout=120s
+      - name: Smoke test
+        run: |
+          kubectl get pods,svc -n "$NAMESPACE"
+          kubectl port-forward svc/fastapi-service 8080:80 -n "$NAMESPACE" >/tmp/port-forward.log 2>&1 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
+          sleep 3
+          curl -f http://localhost:8080/health || (cat /tmp/port-forward.log && exit 1)
+      - name: Show public URL
+        run: echo "Application: https://$(kubectl get route fastapi-route -n "$NAMESPACE" -o jsonpath='{.spec.host}')"
