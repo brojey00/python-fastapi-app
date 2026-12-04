@@ -4,7 +4,8 @@ from .config import settings
 
 app = FastAPI(
     title=settings.APP_NAME,
-    debug=settings.DEBUG
+    debug=settings.DEBUG,
+    telemetry={"logs": False},
 )
 
 #home endpoint
