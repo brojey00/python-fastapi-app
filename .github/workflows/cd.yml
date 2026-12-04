@@ -105,4 +105,5 @@ jobs:
           sleep 3
           curl -f http://localhost:8080/health || (cat /tmp/port-forward.log && exit 1)
       - name: Show public URL
-        run: echo "Application: https://$(kubectl get route fastapi-route -n "$NAMESPACE" -o jsonpath='{.spec.host}')"
+        run: |
+          echo "Application: https://$(kubectl get route fastapi-route -n "$NAMESPACE" -o jsonpath='{.spec.host}')"
